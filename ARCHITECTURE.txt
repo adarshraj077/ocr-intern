@@ -1,0 +1,236 @@
+================================================================================
+                        OCR TEXT EXTRACTOR - PROJECT ARCHITECTURE
+================================================================================
+
+OVERVIEW
+--------
+A client-side web application that extracts text from images and PDF documents
+using AI-powered OCR via the Hugging Face API. Built with vanilla HTML, CSS, 
+and JavaScript - no backend server required.
+
+
+PROJECT STRUCTURE
+-----------------
+ocr-extractor/
+├── index.html      # Main HTML structure and UI layout
+├── styles.css      # Styling and visual design
+├── app.js          # Core application logic, API & Firebase integration
+├── package.json    # Project config and Vite build tool
+├── .env            # Environment variables (API keys - gitignored)
+├── .env.example    # Template for environment variables
+└── .gitignore      # Git ignore rules
+
+
+GETTING STARTED
+---------------
+1. Copy .env.example to .env and fill in your API keys
+2. Run: npm install
+3. Run: npm run dev
+4. Open http://localhost:5173 in your browser
+
+Commands:
+  npm run dev     - Start development server
+  npm run build   - Build for production (outputs to dist/)
+  npm run preview - Preview production build
+
+
+TECHNOLOGY STACK
+----------------
+Frontend:
+  - HTML5
+  - CSS3 (with modern features: flexbox, grid, gradients, animations)
+  - Vanilla JavaScript (ES6+ modules)
+
+Build Tool:
+  - Vite 5.x (fast dev server, environment variable injection)
+
+External Libraries:
+  - PDF.js v3.11.174 (Mozilla's PDF rendering library)
+    CDN: https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/
+  - Firebase SDK v10.7.1 (Firestore for cloud storage)
+    CDN: https://www.gstatic.com/firebasejs/10.7.1/
+
+AI/OCR Service:
+  - Hugging Face Inference API
+  - Model: Qwen/Qwen3-VL-8B-Instruct:novita (Vision-Language Model)
+  - Endpoint: https://router.huggingface.co/v1/chat/completions
+
+Backend/Storage:
+  - Firebase Firestore (NoSQL cloud database)
+  - Collection: ocr_sessions
+
+
+COMPONENT BREAKDOWN
+-------------------
+
+1. index.html
+   - Document structure and semantic markup
+   - Main sections:
+     * Header with title and description
+     * Upload area (drag-and-drop zone)
+     * Preview section (thumbnail grid)
+     * Action section (extract button + progress bar)
+     * Results section (extracted text display)
+     * Toast notifications container
+
+2. styles.css
+   - Dark theme with gradient backgrounds
+   - Responsive layout (max-width: 900px container)
+   - Component styles:
+     * Upload area with drag-over states
+     * Preview grid with remove buttons
+     * Progress bar animations
+     * Results container with copy/download actions
+     * Toast notifications
+
+3. app.js
+   - Configuration:
+     * PDF.js worker setup
+     * API key and endpoint constants
+     * Maximum pages limit (10)
+   
+   - State Management:
+     * imageQueue[] - stores uploaded images as data URLs
+   
+   - Core Functions:
+     * handleFiles()    - routes files to appropriate processors
+     * processImage()   - converts images to base64 data URLs
+     * processPDF()     - renders PDF pages to canvas, converts to images
+     * updatePreview()  - refreshes the thumbnail grid UI
+     * extractText()    - orchestrates the OCR extraction process
+     * callOCRAPI()     - makes API requests to Hugging Face
+     * displayResults() - renders extracted text in the UI
+     * showToast()      - displays notification messages
+   
+   - Event Handlers:
+     * Drag and drop (dragover, dragleave, drop)
+     * File input change
+     * Clear all button
+     * Extract button
+     * Copy/Download buttons
+
+
+DATA FLOW
+---------
+1. User uploads image(s) or PDF
+2. Files are processed:
+   - Images → FileReader → base64 data URL
+   - PDFs → PDF.js → Canvas → base64 data URL (per page)
+3. Images stored in imageQueue array with metadata
+4. User clicks "Extract Text"
+5. ocrSession object initialized with unique sessionId
+6. For each image:
+   - Send base64 image to Hugging Face API
+   - VLM model extracts text from image
+   - Response added to structured ocrSession
+7. Results displayed in UI
+8. Session saved to Firebase Firestore
+9. User can download as TXT or JSON
+
+
+API INTEGRATION
+---------------
+Request Format:
+  POST https://router.huggingface.co/v1/chat/completions
+  Headers:
+    - Authorization: Bearer <API_KEY>
+    - Content-Type: application/json
+  Body:
+    {
+      "model": "Qwen/Qwen3-VL-8B-Instruct:novita",
+      "messages": [{
+        "role": "user",
+        "content": [
+          { "type": "text", "text": "<OCR instructions>" },
+          { "type": "image_url", "image_url": { "url": "<base64 data URL>" }}
+        ]
+      }],
+      "max_tokens": 4096,
+      "temperature": 0.1
+    }
+
+
+FEATURES
+--------
+- Multi-file upload (images + PDFs)
+- Drag and drop support
+- PDF page extraction (up to 10 pages)
+- Real-time progress tracking
+- Preview with remove functionality
+- Structured JSON output with session tracking
+- Firebase cloud storage integration
+- Copy all text to clipboard
+- Download results as TXT file
+- Download results as structured JSON
+- Toast notifications for feedback
+- Responsive dark theme UI
+
+
+JSON OUTPUT SCHEMA
+------------------
+{
+  "sessionId": "ocr_2026-02-09T10-21-33Z",
+  "createdAt": "2026-02-09T10:21:33.412Z",
+  "model": "Qwen/Qwen3-VL-8B-Instruct:novita",
+  "sourceType": "image|pdf|mixed",
+  "files": [
+    {
+      "fileId": "file_1",
+      "fileName": "invoice.pdf",
+      "fileType": "application/pdf",
+      "pages": [
+        {
+          "pageNumber": 1,
+          "imageId": "img_1_1",
+          "extractedText": "Invoice No: 12345...",
+          "confidence": null,
+          "rawResponse": {
+            "provider": "huggingface",
+            "finishReason": "stop"
+          }
+        }
+      ]
+    }
+  ],
+  "fullText": "Merged text of all pages and images"
+}
+
+
+FIREBASE SETUP
+--------------
+Add your Firebase credentials to .env file:
+
+VITE_FIREBASE_API_KEY=your_api_key
+VITE_FIREBASE_AUTH_DOMAIN=your_project.firebaseapp.com
+VITE_FIREBASE_PROJECT_ID=your_project_id
+VITE_FIREBASE_STORAGE_BUCKET=your_project.appspot.com
+VITE_FIREBASE_MESSAGING_SENDER_ID=your_sender_id
+VITE_FIREBASE_APP_ID=your_app_id
+
+Firestore Rules (recommended):
+  rules_version = '2';
+  service cloud.firestore {
+    match /databases/{database}/documents {
+      match /ocr_sessions/{sessionId} {
+        allow read, write: if true;  // Adjust for production
+      }
+    }
+  }
+
+
+LIMITATIONS
+-----------
+- Maximum 10 pages/images per session
+- Client-side only (API key exposed in code)
+- Requires internet connection for API calls
+- Large images may take longer to process
+- API rate limits apply based on Hugging Face account
+
+
+BROWSER COMPATIBILITY
+---------------------
+- Modern browsers with ES6+ support
+- Chrome, Firefox, Safari, Edge (latest versions)
+- Requires JavaScript enabled
+
+================================================================================

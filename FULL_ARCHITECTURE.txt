@@ -1,0 +1,711 @@
+================================================================================
+         OCR TEXT EXTRACTOR — COMPLETE ARCHITECTURE & OCR DEEP-DIVE
+================================================================================
+                          Generated: 17 February 2026
+================================================================================
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 1. PROJECT OVERVIEW
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+A 100% client-side web application that extracts text from images and PDF
+documents using AI-powered OCR. There is NO backend server. The browser
+directly communicates with:
+
+  1. Hugging Face Inference API  — for OCR (Vision-Language Model)
+  2. Firebase Firestore           — for persisting results to cloud (optional)
+
+Tech Stack:
+  - Vanilla HTML5 / CSS3 / JavaScript (ES6 Modules)
+  - Vite 5.x as build tool (dev server + env variable injection)
+  - PDF.js v3.11.174 (Mozilla's PDF renderer, loaded via CDN)
+  - Firebase SDK v10.7.1 (Firestore compat, loaded via CDN)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 2. PROJECT FILE STRUCTURE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+ocr-extractor/
+│
+├── index.html             # UI layout — two-panel design (upload + results)
+├── styles.css             # All styling — light theme, responsive grid
+├── app.js                 # Core logic — upload, OCR API, Firebase, UI updates
+│
+├── firebase-utils.js      # Firestore query helpers (CRUD, search, delete)
+├── fetch-data.js          # Node.js script — fetch Firestore data via SDK
+├── fetch-data-rest.js     # Node.js script — fetch Firestore data via REST API
+│
+├── package.json           # Project metadata, Vite dev dependency
+├── .env                   # API keys (VITE_HF_API_KEY, Firebase config) — gitignored
+└── .env.example           # Template for .env
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 3. OVERALL APPLICATION ARCHITECTURE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+┌─────────────────────────────────────────────────────────────────────────┐
+│                              BROWSER                                    │
+│                                                                         │
+│  ┌──────────────────────┐        ┌──────────────────────┐               │
+│  │   LEFT PANEL          │        │   RIGHT PANEL         │               │
+│  │   (Document Upload)   │        │   (Analysis Results)  │               │
+│  │                        │        │                        │               │
+│  │  • Drag & Drop zone   │        │  • Formatted tab       │               │
+│  │  • File picker        │        │  • Raw text tab        │               │
+│  │  • Image preview      │        │  • Zoom controls       │               │
+│  │  • Thumbnail strip    │        │  • Copy / Download     │               │
+│  │  • Extract button     │        │    (TXT / JSON)        │               │
+│  │  • Progress bar       │        │                        │               │
+│  └─────────┬────────────┘        └───────────▲────────────┘               │
+│             │                                  │                           │
+│             ▼                                  │                           │
+│  ┌─────────────────────────────────────────────┐                          │
+│  │              app.js  (Core Engine)           │                          │
+│  │                                               │                          │
+│  │  • File processing (images & PDFs)           │                          │
+│  │  • imageQueue[] state management             │                          │
+│  │  • ocrSession object (structured results)    │                          │
+│  │  • API call orchestration                    │                          │
+│  │  • DOM manipulation & event handling         │                          │
+│  └──────────┬──────────────┬────────────────────┘                          │
+│              │              │                                                │
+└──────────────┼──────────────┼────────────────────────────────────────────────┘
+               │              │
+               ▼              ▼
+  ┌────────────────────┐  ┌─────────────────────┐
+  │  Hugging Face API   │  │  Firebase Firestore  │
+  │  (OCR Processing)   │  │  (Cloud Storage)     │
+  │                      │  │                       │
+  │  Model: Qwen3-VL-8B │  │  Collection:          │
+  │  Endpoint:           │  │  ocr_sessions         │
+  │  router.huggingface  │  │                       │
+  │  .co/v1/chat/        │  │  Document per session │
+  │  completions         │  │  with nested files &  │
+  │                      │  │  pages arrays         │
+  └────────────────────┘  └─────────────────────┘
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 4. HOW THE OCR WORKS — DETAILED PIPELINE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+The OCR in this project does NOT use traditional OCR (like Tesseract). Instead
+it uses a Vision-Language Model (VLM) — an AI model that can "see" images and
+produce text. The model used is:
+
+    Qwen/Qwen3-VL-8B-Instruct:novita
+
+This is an 8-billion parameter multimodal model that accepts both text
+instructions and images, and returns text output. It understands visual
+content and can extract text from documents, handwriting, tables, etc.
+
+The OCR pipeline has 4 stages:
+
+╔══════════════════════════════════════════════════════════════════════════╗
+║  STAGE 1: INPUT ACQUISITION (Client-Side)                              ║
+║                                                                         ║
+║  User provides input via:                                               ║
+║    A) Drag & drop files onto the upload area                           ║
+║    B) Click "Upload New" button → native file picker                   ║
+║                                                                         ║
+║  Accepted formats:                                                      ║
+║    • Images: JPG, PNG, GIF, WEBP (any image/* MIME type)               ║
+║    • Documents: PDF (application/pdf)                                   ║
+║                                                                         ║
+║  Limit: Maximum 10 pages/images per session                            ║
+╚══════════════════════════════════════════════════════════════════════════╝
+                                    │
+                                    ▼
+╔══════════════════════════════════════════════════════════════════════════╗
+║  STAGE 2: FILE PROCESSING & CONVERSION TO BASE64 (Client-Side)        ║
+║                                                                         ║
+║  handleFiles(files) routes each file:                                   ║
+║                                                                         ║
+║  ┌─────────────────────────────────────────────────────────────┐        ║
+║  │ IF file.type === 'image/*':                                  │        ║
+║  │   processImage(file)                                         │        ║
+║  │     1. FileReader.readAsDataURL(file)                        │        ║
+║  │     2. Produces: "data:image/png;base64,iVBORw0KGgo..."     │        ║
+║  │     3. Stored in imageQueue[] as { dataUrl, name, ... }     │        ║
+║  │                                                               │        ║
+║  │ IF file.type === 'application/pdf':                           │        ║
+║  │   processPDF(file)                                            │        ║
+║  │     1. file.arrayBuffer() → raw binary                       │        ║
+║  │     2. pdfjsLib.getDocument({ data: arrayBuffer })           │        ║
+║  │     3. For each page (up to 10):                              │        ║
+║  │        a. pdf.getPage(i) → page object                       │        ║
+║  │        b. page.getViewport({ scale: 2 }) — 2x for quality   │        ║
+║  │        c. Create <canvas> sized to viewport                   │        ║
+║  │        d. page.render({ canvasContext, viewport })           │        ║
+║  │        e. canvas.toDataURL('image/png')                       │        ║
+║  │        f. Each page becomes a separate base64 PNG image      │        ║
+║  │        g. Stored in imageQueue[] with pageNumber metadata    │        ║
+║  └─────────────────────────────────────────────────────────────┘        ║
+║                                                                         ║
+║  KEY POINT: Every input (image or PDF page) is converted to a          ║
+║  base64 data URL (PNG format). This is the universal format sent       ║
+║  to the API. PDFs are rasterized at 2x scale for better accuracy.      ║
+║                                                                         ║
+║  The imageQueue[] array holds all pages:                                ║
+║  [                                                                      ║
+║    { id, name, dataUrl, type, originalFileName, pageNumber, ... },     ║
+║    { id, name, dataUrl, type, originalFileName, pageNumber, ... },     ║
+║    ...                                                                  ║
+║  ]                                                                      ║
+╚══════════════════════════════════════════════════════════════════════════╝
+                                    │
+                                    ▼
+╔══════════════════════════════════════════════════════════════════════════╗
+║  STAGE 3: OCR API CALL — FEEDING TEXT/IMAGE TO THE MODEL               ║
+║                                                                         ║
+║  When user clicks "Extract Text", extractText(apiKey) runs.            ║
+║  For EACH image in imageQueue[], callOCRAPI() is called:               ║
+║                                                                         ║
+║  ┌─────────────────────────────────────────────────────────────┐        ║
+║  │  HTTP POST Request                                           │        ║
+║  │  URL: https://router.huggingface.co/v1/chat/completions     │        ║
+║  │                                                               │        ║
+║  │  Headers:                                                     │        ║
+║  │    Authorization: Bearer <VITE_HF_API_KEY>                   │        ║
+║  │    Content-Type: application/json                             │        ║
+║  │                                                               │        ║
+║  │  Body (JSON):                                                 │        ║
+║  │  {                                                            │        ║
+║  │    "model": "Qwen/Qwen3-VL-8B-Instruct:novita",             │        ║
+║  │    "messages": [                                              │        ║
+║  │      {                                                        │        ║
+║  │        "role": "user",                                        │        ║
+║  │        "content": [                                           │        ║
+║  │          {                                                    │        ║
+║  │            "type": "text",                                    │        ║
+║  │            "text": "<SYSTEM PROMPT - OCR INSTRUCTIONS>"      │        ║
+║  │          },                                                   │        ║
+║  │          {                                                    │        ║
+║  │            "type": "image_url",                               │        ║
+║  │            "image_url": {                                     │        ║
+║  │              "url": "data:image/png;base64,iVBOR..."         │        ║
+║  │            }                                                  │        ║
+║  │          }                                                    │        ║
+║  │        ]                                                      │        ║
+║  │      }                                                        │        ║
+║  │    ],                                                         │        ║
+║  │    "max_tokens": 4096,                                        │        ║
+║  │    "temperature": 0.1                                         │        ║
+║  │  }                                                            │        ║
+║  └─────────────────────────────────────────────────────────────┘        ║
+║                                                                         ║
+║  THE SYSTEM PROMPT (what instructs the model):                          ║
+║  ─────────────────────────────────────────────                          ║
+║  "You are an expert OCR system. Extract ALL text from this image       ║
+║   with maximum accuracy.                                                ║
+║                                                                         ║
+║   Instructions:                                                         ║
+║   - Extract every single word, number, and character visible            ║
+║   - Preserve the original formatting, layout, and structure             ║
+║   - Include headers, paragraphs, lists, tables, captions               ║
+║   - If there are multiple columns, process them in reading order        ║
+║   - Do not describe the image - only output the extracted text          ║
+║   - If handwritten text, do your best to transcribe accurately          ║
+║   - If text is unclear, include [unclear] if highly uncertain           ║
+║   - Output ONLY the extracted text, nothing else"                       ║
+║                                                                         ║
+║  HOW INPUT IS FED:                                                      ║
+║  • Text prompt and image are sent together as a multimodal message     ║
+║  • The image is embedded inline as a base64 data URL (not uploaded     ║
+║    to any server first)                                                 ║
+║  • The API follows OpenAI chat completions format                       ║
+║  • temperature=0.1 keeps output deterministic/accurate                  ║
+║  • max_tokens=4096 allows up to ~3000 words of extracted text          ║
+║  • Images are processed sequentially (one at a time, awaited)          ║
+╚══════════════════════════════════════════════════════════════════════════╝
+                                    │
+                                    ▼
+╔══════════════════════════════════════════════════════════════════════════╗
+║  STAGE 4: OUTPUT — HOW RESULTS COME BACK                               ║
+║                                                                         ║
+║  API Response Format (JSON):                                            ║
+║  ┌─────────────────────────────────────────────────────────────┐        ║
+║  │  {                                                           │        ║
+║  │    "choices": [                                              │        ║
+║  │      {                                                        │        ║
+║  │        "message": {                                           │        ║
+║  │          "role": "assistant",                                 │        ║
+║  │          "content": "Invoice No: 12345\nDate: 2026-01-15\n  │        ║
+║  │                      Bill To: John Doe\n..."                 │        ║
+║  │        },                                                     │        ║
+║  │        "finish_reason": "stop"                                │        ║
+║  │      }                                                        │        ║
+║  │    ]                                                          │        ║
+║  │  }                                                            │        ║
+║  └─────────────────────────────────────────────────────────────┘        ║
+║                                                                         ║
+║  Extraction from response:                                              ║
+║    text = data.choices[0].message.content   ← the extracted text       ║
+║    finishReason = data.choices[0].finish_reason  ← "stop" or "error"   ║
+║                                                                         ║
+║  The extracted text is:                                                  ║
+║    • Plain text with newlines preserving document structure             ║
+║    • May contain paragraphs, headers, list items, table data           ║
+║    • [unclear] markers where model was uncertain                        ║
+║    • No HTML, no JSON — just raw text                                   ║
+║                                                                         ║
+║  Error handling:                                                        ║
+║    • If response.ok === false, error message is extracted               ║
+║    • If data.choices is missing/empty, "Invalid API response" thrown    ║
+║    • Errors are stored per-page in the ocrSession object               ║
+╚══════════════════════════════════════════════════════════════════════════╝
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 5. END-TO-END DATA FLOW (Step by Step)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  User                    Browser (app.js)               Hugging Face         Firebase
+   │                          │                              │                    │
+   │  1. Drops/selects file   │                              │                    │
+   │─────────────────────────>│                              │                    │
+   │                          │                              │                    │
+   │                 2. handleFiles()                         │                    │
+   │                    ├─ Image? → FileReader → base64      │                    │
+   │                    └─ PDF? → PDF.js → Canvas → base64   │                    │
+   │                          │                              │                    │
+   │                 3. Stores in imageQueue[]                │                    │
+   │                    Updates preview UI                    │                    │
+   │                          │                              │                    │
+   │  4. Clicks "Extract"     │                              │                    │
+   │─────────────────────────>│                              │                    │
+   │                          │                              │                    │
+   │                 5. Creates ocrSession object             │                    │
+   │                    Groups images by original file        │                    │
+   │                          │                              │                    │
+   │                 6. FOR EACH image in queue:              │                    │
+   │                    ├─ Updates progress bar               │                    │
+   │                    │                                     │                    │
+   │                    ├─ callOCRAPI(apiKey, base64DataUrl) │                    │
+   │                    │   POST /v1/chat/completions ──────>│                    │
+   │                    │   { model, messages:[{text+image}]}│                    │
+   │                    │                                     │                    │
+   │                    │          Model processes image      │                    │
+   │                    │          Extracts text visually      │                    │
+   │                    │                                     │                    │
+   │                    │   <── { choices:[{message.content}]}│                    │
+   │                    │                                     │                    │
+   │                    ├─ Stores text in ocrSession          │                    │
+   │                    │   .files[name].pages[n].extractedText                   │
+   │                    │                                     │                    │
+   │                    └─ Next image...                      │                    │
+   │                          │                              │                    │
+   │                 7. Combines all text:                    │                    │
+   │                    file.combinedText = per-file text     │                    │
+   │                    session.fullText = all text joined    │                    │
+   │                          │                              │                    │
+   │                 8. displayResults(results)               │                    │
+   │                    ├─ Formatted tab: HTML paragraphs     │                    │
+   │                    └─ Raw tab: <pre> block               │                    │
+   │                          │                              │                    │
+   │                 9. saveToFirebase(ocrSession) ─────────────────────────────>│
+   │                    Saves flat document to                │                    │
+   │                    ocr_sessions/{sessionId}              │                    │
+   │                          │                              │                    │
+   │  10. Sees results        │                              │                    │
+   │<─────────────────────────│                              │                    │
+   │                          │                              │                    │
+   │  11. Copy/Download       │                              │                    │
+   │      (TXT or JSON)       │                              │                    │
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 6. OCR SESSION DATA STRUCTURE (ocrSession object)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+The ocrSession is the single source of truth during extraction. It is:
+  • Built in-memory as extraction progresses
+  • Displayed in the UI after completion
+  • Saved to Firebase Firestore
+  • Downloadable as JSON
+
+Structure (in-memory):
+{
+  sessionId:    "ocr_2026-02-17T10-30-00-000Z",    // unique timestamp ID
+  createdAt:    "2026-02-17T10:30:00.000Z",          // ISO timestamp
+  model:        "Qwen/Qwen3-VL-8B-Instruct:novita", // model used
+  sourceType:   "image" | "pdf" | "mixed",           // detected from inputs
+  totalFiles:   2,                                     // number of original files
+  totalPages:   5,                                     // total pages processed
+
+  files: {                                // Object keyed by sanitized filename
+    "invoice_pdf": { ... },
+    "receipt_png": { ... }
+  },
+
+  filesList: [                            // Same data as ordered array
+    {
+      fileId:       "file_1717000000000",
+      fileName:     "invoice.pdf",
+      fileType:     "application/pdf",
+      fileIndex:    0,
+      uploadedAt:   "2026-02-17T10:30:01.000Z",
+      totalPages:   3,
+      combinedText: "All text from all pages of this file...",
+
+      pages: {                            // Object keyed by page_N
+        "page_1": { ... },
+        "page_2": { ... }
+      },
+
+      pagesList: [                        // Same data as ordered array
+        {
+          pageNumber:     1,
+          imageId:        "img_1_1",
+          pageName:       "invoice.pdf - Page 1",
+          extractedText:  "Invoice No: 12345\nDate: ...",   // THE OCR OUTPUT
+          error:          null,                               // or error message
+          confidence:     null,                               // reserved
+          processedAt:    "2026-02-17T10:30:02.000Z",
+          rawResponse: {
+            provider:     "huggingface",
+            finishReason: "stop"                              // or "error"
+          }
+        }
+      ]
+    }
+  ],
+
+  fullText: "All text from all pages, all files, joined by ---"
+}
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 7. FIREBASE STORAGE — WHAT GETS SAVED
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Collection: ocr_sessions
+Document ID: sessionId (e.g., "ocr_2026-02-17T10-30-00-000Z")
+
+The document saved is a flattened version of ocrSession:
+
+{
+  sessionId:   "...",
+  createdAt:   "...",
+  model:       "...",
+  sourceType:  "...",
+  totalFiles:  2,
+  totalPages:  5,
+  fullText:    "..." (only if totalFiles > 1),
+
+  files: [                         // Array (not object) for Firestore
+    {
+      fileId:       "...",
+      fileName:     "invoice.pdf",
+      fileType:     "application/pdf",
+      fileIndex:    0,
+      uploadedAt:   "...",
+      totalPages:   3,
+      combinedText: "..." (only if totalPages > 1),
+
+      pages: [
+        {
+          pageNumber:    1,
+          imageId:       "img_1_1",
+          pageName:      "invoice.pdf - Page 1",
+          extractedText: "Invoice No: 12345...",
+          error:         "",
+          processedAt:   "...",
+          finishReason:  "stop"
+        }
+      ]
+    }
+  ]
+}
+
+Key optimizations for Firestore:
+  • fullText only included when multiple files exist (avoids duplication)
+  • combinedText only included when a file has multiple pages
+  • Flat document structure (no sub-collections) for simpler queries
+  • Images are NOT stored in Firestore (only extracted text)
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 8. UI ARCHITECTURE (index.html + styles.css)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Layout: Two-panel responsive grid (collapses to single column on mobile)
+
+┌────────────────────────────────────────────────────────────────┐
+│  HEADER: "Vision" title + description + clear button          │
+├──────────────────────────┬─────────────────────────────────────┤
+│                          │                                     │
+│   LEFT PANEL             │   RIGHT PANEL                       │
+│   Document Upload        │   Analysis Results                  │
+│                          │                                     │
+│  ┌────────────────────┐  │  ┌───────────────────────────────┐  │
+│  │ Doc Name  [Upload] │  │  │ Title  [Zoom] [Copy] [DL]    │  │
+│  ├────────────────────┤  │  ├───────────────────────────────┤  │
+│  │                    │  │  │ [Formatted] [Raw]  Copy|TXT|J │  │
+│  │                    │  │  ├───────────────────────────────┤  │
+│  │   Image Preview    │  │  │                               │  │
+│  │   (or drag/drop    │  │  │   Extracted text results      │  │
+│  │    placeholder)    │  │  │   displayed here               │  │
+│  │                    │  │  │                               │  │
+│  │                    │  │  │   • Per-file sections          │  │
+│  │                    │  │  │   • Formatted paragraphs       │  │
+│  ├────────────────────┤  │  │   • Or raw text with pre      │  │
+│  │ [thumb][thumb]...  │  │  │                               │  │
+│  ├────────────────────┤  │  │                               │  │
+│  │ [  Extract Text  ] │  │  │                               │  │
+│  │ ▓▓▓▓▓▓▓░░░ 3/5    │  │  │                               │  │
+│  └────────────────────┘  │  └───────────────────────────────┘  │
+│                          │                                     │
+├──────────────────────────┴─────────────────────────────────────┤
+│  TOAST NOTIFICATION (bottom center, slides in/out)            │
+└────────────────────────────────────────────────────────────────┘
+
+Responsive breakpoints:
+  • <= 1024px: Single column layout
+  • <= 600px:  Compact headers, centered controls
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 9. KEY FUNCTIONS IN app.js — DETAILED BREAKDOWN
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+ FUNCTION                  WHAT IT DOES
+ ─────────────────────────────────────────────────────────────────────────
+ handleFiles(files)        Entry point for file processing. Loops through
+                           dropped/selected files. Routes to processImage
+                           or processPDF based on MIME type. Enforces
+                           MAX_PAGES=10 limit. Calls updatePreview().
+
+ processImage(file)        Reads image via FileReader.readAsDataURL().
+                           Returns a Promise. Pushes { id, name, dataUrl,
+                           type:'image', pageNumber:1 } to imageQueue[].
+
+ processPDF(file)          Converts PDF to images using PDF.js:
+                           1) ArrayBuffer → pdfjsLib.getDocument()
+                           2) For each page: render at 2x scale to canvas
+                           3) canvas.toDataURL('image/png')
+                           4) Push each page to imageQueue[] with metadata
+
+ updatePreview()           Rebuilds the entire preview UI:
+                           • Shows/hides placeholder vs preview
+                           • Sets main preview image
+                           • Builds thumbnail strip with remove buttons
+                           • Enables/disables extract button
+
+ extractText(apiKey)       Main orchestrator:
+                           1) Creates ocrSession object
+                           2) Groups imageQueue by original file
+                           3) Loops through all images sequentially
+                           4) Calls callOCRAPI() for each
+                           5) Builds structured results
+                           6) Calls displayResults()
+                           7) Calls saveToFirebase()
+
+ callOCRAPI(apiKey, url)   Makes the actual API call:
+                           • POST to Hugging Face chat/completions
+                           • Sends multimodal message (text + image)
+                           • Returns { text, finishReason }
+                           • Throws on HTTP errors or invalid response
+
+ displayResults(results)   Renders results in two tabs:
+                           • Formatted: HTML with <p> tags, escaped
+                           • Raw: <pre> block with all text joined
+
+ saveToFirebase(session)   Saves flattened session document to Firestore.
+                           Only saves text data (no images).
+                           Handles missing Firebase gracefully.
+
+ copyAllText()             Copies raw text tab content to clipboard.
+
+ downloadTxt()             Creates Blob with text, triggers download
+                           as "ocr-results-YYYY-MM-DD.txt".
+
+ downloadJson()            Serializes ocrSession to JSON, triggers
+                           download as "{sessionId}.json".
+
+ showToast(msg, type)      Shows bottom notification (success/error),
+                           auto-hides after 3 seconds.
+
+ determineSourceType()     Returns 'image', 'pdf', or 'mixed' based
+                           on types present in imageQueue[].
+
+ sanitizeFileName(name)    Cleans filename for Firestore document keys:
+                           replaces special chars, spaces, limits length.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 10. UTILITY FILES
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+firebase-utils.js
+─────────────────
+  Browser-side Firestore query helpers (ES6 module exports).
+  Functions: getAllSessions, getSessionById, getSessionFiles, getFileById,
+  getFileByName, getFullSession, searchFilesContainingText, getFilesByType,
+  deleteSession, deleteFile, getSessionCount, getSessionsByDateRange,
+  getSessionsByType.
+  Used for programmatic access to stored OCR data.
+
+fetch-data.js
+─────────────
+  Node.js CLI script. Fetches OCR sessions from Firestore using the
+  REST API. Displays session metadata + file details + text previews.
+  Can export all data to JSON file.
+
+fetch-data-rest.js
+──────────────────
+  Simpler Node.js script. Fetches all sessions via Firestore REST API
+  (no SDK required). Includes curl and Python examples in comments.
+  Project ID: photorecipe-os3gr
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 11. ENVIRONMENT VARIABLES & CONFIGURATION
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+All secrets are in .env (injected by Vite via import.meta.env.VITE_*):
+
+  VITE_HF_API_KEY                   — Hugging Face API token
+  VITE_FIREBASE_API_KEY             — Firebase web API key
+  VITE_FIREBASE_AUTH_DOMAIN         — Firebase auth domain
+  VITE_FIREBASE_PROJECT_ID          — Firebase project ID
+  VITE_FIREBASE_STORAGE_BUCKET      — Firebase storage bucket
+  VITE_FIREBASE_MESSAGING_SENDER_ID — Firebase messaging sender ID
+  VITE_FIREBASE_APP_ID              — Firebase app ID
+
+Firebase is optional — the app works in "local mode" without it.
+The HF API key is required for OCR functionality.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 12. PDF PROCESSING DEEP-DIVE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+PDF.js is Mozilla's PDF rendering library. It runs entirely in the browser.
+
+  Worker: pdf.worker.min.js (loaded from CDN)
+  Version: 3.11.174
+
+  Flow:
+    file (File object)
+      → file.arrayBuffer()               // get raw bytes
+      → pdfjsLib.getDocument({ data })    // parse PDF structure
+      → pdf.getPage(pageNum)              // get individual page
+      → page.getViewport({ scale: 2 })    // calculate dimensions at 2x
+      → canvas (created in memory)        // not appended to DOM
+      → page.render({ canvasContext })     // draw PDF page onto canvas
+      → canvas.toDataURL('image/png')     // convert canvas to base64 PNG
+
+  Why scale=2?
+    Higher resolution = better OCR accuracy. The VLM can read smaller text
+    more accurately when the image has more pixels.
+
+  Why PNG?
+    Lossless compression preserves text edges better than JPEG for OCR.
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 13. API DETAILS & MODEL INFORMATION
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Provider:    Hugging Face Inference API (via router)
+Endpoint:    https://router.huggingface.co/v1/chat/completions
+Protocol:    OpenAI-compatible chat completions format
+
+Model:       Qwen/Qwen3-VL-8B-Instruct:novita
+Type:        Vision-Language Model (VLM)
+Parameters:  8 Billion
+Capability:  Accepts text + image input, produces text output
+Provider:    Hosted by Novita AI via Hugging Face router
+
+API Parameters:
+  • max_tokens: 4096 — maximum output length (~3000 words)
+  • temperature: 0.1 — near-deterministic for consistency
+  • No system message — instructions are in the user message
+
+Why VLM instead of traditional OCR?
+  • Understands context, not just character shapes
+  • Handles handwriting, tables, mixed layouts
+  • Can infer structure (headers, lists, paragraphs)
+  • Single model handles all document types
+  • No language-specific training needed
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 14. STATE MANAGEMENT
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+All state is managed via plain JavaScript variables (no framework):
+
+  imageQueue[]          — Array of all uploaded images/pages with base64 data
+  fileMap (Map)         — Tracks original files and their page relationships
+  currentPreviewIndex   — Which image is shown in the main preview
+  currentZoom           — Zoom percentage for results panel (50-200%)
+  ocrSession            — The structured OCR result object (null until extract)
+  db                    — Firebase Firestore instance (null if not configured)
+
+Lifecycle:
+  1. Empty state: imageQueue=[], ocrSession=null
+  2. After upload: imageQueue populated, preview shown
+  3. During extraction: ocrSession being built, progress shown
+  4. After extraction: ocrSession complete, results displayed
+  5. Clear: everything reset to empty state
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 15. EVENT HANDLING
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Event                Handler                     Action
+  ─────────────────────────────────────────────────────────────────────
+  dragover             uploadArea                  Add dragover class
+  dragleave            uploadArea                  Remove dragover class
+  drop                 uploadArea                  handleFiles(e.dataTransfer.files)
+  click                uploadArea                  Open file picker (if empty)
+  change               fileInput                   handleFiles(e.target.files)
+  click                clearBtn                    Reset all state & UI
+  click                extractBtn                  extractText(API_KEY)
+  click                refreshBtn                  Re-run extraction
+  click                copyAllBtn / copyAllBtn2    Copy text to clipboard
+  click                downloadBtn / downloadTxtBtn Download as .txt
+  click                downloadJsonBtn/Btn2        Download as .json
+  click                zoomInBtn                   Increase zoom 25%
+  click                zoomOutBtn                  Decrease zoom 25%
+  click                tabBtns                     Switch formatted/raw tabs
+  click                thumbnail                   Switch preview image
+  click                thumbnail .remove-btn       Remove image from queue
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 16. SECURITY CONSIDERATIONS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  • API keys are exposed in client-side code (Vite injects them at build)
+  • .env file is gitignored to avoid committing secrets
+  • Firebase security relies on Firestore rules (currently open: allow read, write: if true)
+  • HTML output is XSS-safe: escapeHtml() sanitizes all extracted text
+  • No authentication system — anyone with the URL can use the app
+  • Images never leave the browser except as base64 in API requests
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+ 17. LIMITATIONS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  • Maximum 10 pages/images per OCR session
+  • Client-side only — API key visible in browser DevTools
+  • Requires internet for API calls (no offline OCR)
+  • Sequential processing — one image at a time (not parallel)
+  • max_tokens=4096 may truncate very long documents
+  • Large images increase payload size and processing time
+  • No image pre-processing (rotation, deskew, contrast enhancement)
+  • Hugging Face API rate limits apply based on account tier
+  • No user authentication or multi-user support
+  • Firebase Firestore has a 1MB document size limit
+
+
+================================================================================
+                              END OF ARCHITECTURE
+================================================================================
